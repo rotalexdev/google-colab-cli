@@ -12,9 +12,24 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import keyring
+import keyring.backends.null
 import pytest
 import typer
 from unittest.mock import MagicMock
+
+from colab_cli.auth import AuthProvider
+
+
+@pytest.fixture(autouse=True)
+def isolate_keyring():
+    """Never touch the host OS keyring during unit tests."""
+    prev = keyring.get_keyring()
+    keyring.set_keyring(keyring.backends.null.Keyring())
+    try:
+        yield
+    finally:
+        keyring.set_keyring(prev)
 
 
 @pytest.fixture(autouse=True)
@@ -26,6 +41,8 @@ def mock_common_state(mocker):
     mock_state.store = MagicMock()
     mock_state.client = MagicMock()
     mock_state.history = MagicMock()
+    mock_state.auth_provider = AuthProvider.OAUTH2
+    mock_state.config_path = None
 
     # Token refresh is covered in test_common.py; elsewhere just read the store.
     def get_session(name, ignore_missing_session=False):

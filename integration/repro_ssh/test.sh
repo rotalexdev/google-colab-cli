@@ -65,8 +65,12 @@ fi
 echo "OFFLINE SMOKE PASSED"
 
 # ---------- Part B: live end-to-end (needs auth + a VM) ----------------------
+# OAuth2 is usable if a token is cached in the OS keyring.
+has_oauth2_token() {
+  timeout 10 uv run python -c "import sys, keyring; sys.exit(0 if keyring.get_password('google-colab-cli', 'oauth_token') else 1)" > /dev/null 2>&1
+}
 # Auth detection (mirrors integration/repro_run_command/test.sh).
-if [ -f "$HOME/.config/colab-cli/token.json" ]; then
+if has_oauth2_token; then
   AUTH_FLAGS="--auth=oauth2"
 elif command -v gcloud >/dev/null && gcloud auth application-default print-access-token >/dev/null 2>&1; then
   ADC_TOKEN=$(gcloud auth application-default print-access-token 2>/dev/null)
@@ -160,6 +164,20 @@ if ! echo "$E2E_OUT" | grep -q "$MARKER"; then
   exit 1
 fi
 echo "[SUCCESS] Handshake + pubkey-auth + bridge + remote exec all work."
+
+echo "[*] End-to-end: colab ssh -i <key>.pub -- CMD (public key path)."
+PUB_MARKER="ssh-pub-ok-$$-$RANDOM"
+PUB_OUT=$(
+  timeout 120 uv run colab $AUTH_FLAGS --config "$SESSION_FILE" ssh \
+    -s "$SESSION_NAME" -i "$KEY.pub" -- "whoami; echo $PUB_MARKER" </dev/null 2>&1
+)
+PUB_RC=$?
+echo "$PUB_OUT"
+if [ "$PUB_RC" -ne 0 ] || ! echo "$PUB_OUT" | grep -q "$PUB_MARKER"; then
+  echo "[FAILURE] colab ssh -i <key>.pub -- CMD failed (rc=$PUB_RC)."
+  exit 1
+fi
+echo "[SUCCESS] --identity with .pub suffix works end-to-end."
 
 echo "[*] Negative: an RSA key is rejected by the server (non-interactive)."
 ssh-keygen -t rsa -b 2048 -N "" -f "$RSA_KEY" >/dev/null

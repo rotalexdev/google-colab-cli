@@ -26,7 +26,6 @@ from typing_extensions import Annotated
 
 from colab_cli.runtime import ColabRuntime
 from colab_cli.utils import handle_image, is_terminal_error, render_display_data
-from colab_cli.console import connect_console
 
 _console = Console()
 
@@ -34,8 +33,14 @@ TITLE_REGEX = re.compile(r"^\s*#\s*@title\s+(.*)", re.MULTILINE)
 ENV_KEY_REGEX = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
-def is_stdin_tty():
-    return sys.stdin.isatty()
+def is_stdin_tty() -> bool:
+    """True if stdin is a terminal."""
+    return sys.stdin is not None and sys.stdin.isatty()
+
+
+def is_stdout_tty() -> bool:
+    """True if stdout is a terminal."""
+    return sys.stdout is not None and sys.stdout.isatty()
 
 
 def _parse_env_vars(env: Optional[List[str]]) -> dict[str, str]:
@@ -149,7 +154,10 @@ def exec_command(
     ] = None,
     timeout: Annotated[
         Optional[float],
-        typer.Option("--timeout", help="Timeout in seconds for code execution"),
+        typer.Option(
+            "--timeout",
+            help="Seconds to wait without output before failing (0 for no limit)",
+        ),
     ] = 30.0,
     env: Annotated[
         Optional[List[str]],
@@ -369,35 +377,6 @@ def repl(
             state.store.add(s)
 
 
-def console(
-    session: Annotated[
-        Optional[str], typer.Option("-s", "--session", help="Session name")
-    ] = None,
-):
-    """Connect to raw TTY console"""
-    from colab_cli.common import state
-
-    name = state.resolve_session(session)
-    s = state.get_session(name)
-    state.history.log_event(s.name, "console_started", {})
-    s.running = "console"
-    state.store.add(s)
-    try:
-        connect_console(s)
-    except Exception as e:
-        if is_terminal_error(e):
-            typer.echo(
-                f"[colab] Session '{name}' appears to be lost (404/401). Cleaning up."
-            )
-            state.prune_session(name)
-            raise typer.Exit(1)
-        raise e
-    finally:
-        s.running = None
-        state.store.add(s)
-
-
 def register(app: typer.Typer):
     app.command(name="exec")(exec_command)
     app.command()(repl)
-    app.command()(console)
