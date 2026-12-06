@@ -42,6 +42,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -331,13 +332,15 @@ def _explain_handshake_failure(status: Optional[int], body: bytes) -> str:
             message = (
                 f"SSH session limit reached (HTTP 429): {limit} of {limit} "
                 "SSH sessions in use on this runtime. Close another "
-                "`colab ssh` or IDE connection to it and retry. The limit "
+                "`colab ssh` or IDE connection to it and retry. If the "
+                "previous client died, retry with `--force`. The limit "
                 "depends on your Colab plan."
             )
         case 429:
             message = (
                 "Already-active SSH session (HTTP 429): another `colab ssh` "
-                "is connected to this runtime. Disconnect it and retry."
+                "is connected to this runtime. Disconnect it and retry. "
+                "If the previous client died, retry with `--force`."
             )
         case 502:
             message = (
@@ -373,7 +376,10 @@ def _connect_websocket(url: str, pubkey: str) -> websocket.WebSocket:
     agent = COLAB_CLIENT_AGENT_HEADER
     header = [f"{_PUBKEY_HEADER}: {pubkey}", f"{agent['key']}: {agent['value']}"]
     try:
-        ws.connect(url, header=header)
+        # The runtime rejects an upgrade that carries an Origin header with 403,
+        # treating it as a cross-origin browser request. A CLI is not a browser,
+        # so the header must not be sent at all.
+        ws.connect(url, header=header, suppress_origin=True)
         return ws
     except websocket.WebSocketBadStatusException as e:
         status = getattr(e, "status_code", None)
@@ -403,6 +409,23 @@ def _close_quietly(ws: websocket.WebSocket) -> None:
         ws.close()
     except Exception:  # Best-effort close.
         pass
+
+
+def _killStaleSshd(session: SessionState) -> None:
+    """Kills existing SSH sessions on the runtime via the kernel."""
+    from colab_cli.runtime import ColabRuntime
+
+    typer.echo("[colab] --force: killing stale SSH sessions...", err=True)
+    rt = ColabRuntime(session.url, session.token, kernel_id=session.kernel_id)
+    try:
+        rt.execute_code(
+            "import os; os.system('pkill -P $(pgrep -o -x sshd)')",
+            timeout=10.0,
+        )
+    except Exception as e:
+        typer.echo(f"[colab] --force: failed to kill sshd: {e}", err=True)
+    finally:
+        rt.stop()
 
 
 _DATA_OPCODES = (websocket.ABNF.OPCODE_BINARY, websocket.ABNF.OPCODE_TEXT)
@@ -461,18 +484,47 @@ def _proxy_command(session: SessionState, identity: Optional[str], mode: str) ->
     """
     from colab_cli.common import state
 
-    argv = [sys.executable, "-m", "colab_cli.cli"]
+    win = sys.platform == "win32"
+
+    def path_arg(p: str) -> str:
+        """Forward slashes on Windows: Git for Windows' ssh runs ProxyCommand
+        through bash, which eats unquoted backslashes as escapes, while
+        CreateProcessW and Python accept `D:/...` paths just the same."""
+        return p.replace("\\", "/") if win else p
+
+    argv = [path_arg(sys.executable), "-m", "colab_cli.cli"]
     if state.auth_provider is not AuthProvider.OAUTH2:
         argv += ["--auth", state.auth_provider.value]
     if state.config_path:
-        argv += ["--config", os.path.abspath(state.config_path)]
+        argv += ["--config", path_arg(os.path.abspath(state.config_path))]
     argv += ["ssh", "--proxy-mode", "-s", session.name]
     if identity:
-        argv += ["--identity", identity]
+        argv += ["--identity", path_arg(identity)]
     argv += ["--colab-internal-mode", mode]
-    if sys.platform == "win32":
+    if win:
         return subprocess.list2cmdline(argv)
     return shlex.join(argv)
+
+
+def _ssh_null_device() -> str:
+    """Null device path understood by the ``ssh`` on PATH.
+
+    Native Windows OpenSSH wants ``nul``, but MSYS/Cygwin builds (Git for
+    Windows' ``/usr/bin/ssh``) treat ``nul`` as a regular file and write the
+    host key into ``./nul``. Those builds ship ``msys-2.0.dll`` or
+    ``cygwin1.dll`` next to ``ssh.exe`` and understand ``/dev/null``.
+    """
+    if sys.platform != "win32":
+        return os.devnull
+    ssh_path = shutil.which("ssh")
+    if ssh_path:
+        bin_dir = os.path.dirname(ssh_path)
+        if any(
+            os.path.exists(os.path.join(bin_dir, dll))
+            for dll in ("msys-2.0.dll", "cygwin1.dll")
+        ):
+            return "/dev/null"
+    return os.devnull
 
 
 def _ssh_base_args(proxy_command: str, identity: Optional[str]) -> list[str]:
@@ -484,7 +536,7 @@ def _ssh_base_args(proxy_command: str, identity: Optional[str]) -> list[str]:
         "-o",
         "StrictHostKeyChecking=no",
         "-o",
-        f"UserKnownHostsFile={os.devnull}",
+        f"UserKnownHostsFile={_ssh_null_device()}",
         "-o",
         "LogLevel=ERROR",
     ]
@@ -785,6 +837,17 @@ def ssh(
             ),
         ),
     ] = False,
+    force: Annotated[
+        bool,
+        typer.Option(
+            "--force",
+            help=(
+                "Kill all existing SSH sessions on the runtime before "
+                "connecting. Use when a dead client causes HTTP 429 on "
+                "reconnect."
+            ),
+        ),
+    ] = False,
     ssh_mode: Annotated[
         str, typer.Option("--colab-internal-mode", hidden=True)
     ] = _DEFAULT_SSH_MODE,
@@ -812,6 +875,8 @@ def ssh(
     if cmd:
         with contextlib.redirect_stdout(sys.stderr):
             s = _resolve_session(session)
+        if force:
+            _killStaleSshd(s)
         _warn_accelerator_ignored(gpu, tpu, False, high_mem=high_mem)
         if rm:
             typer.echo("[colab] --rm ignored with -- CMD.", err=True)
@@ -822,10 +887,14 @@ def ssh(
         raise typer.Exit(code=_run_proxy_bridge(s, identity, rm, ssh_mode))
     if proxy_mode:
         s, created = _select_proxy_session(session, gpu, tpu, high_mem=high_mem)
+        if force:
+            _killStaleSshd(s)
         _warn_accelerator_ignored(gpu, tpu, created, high_mem=high_mem)
         raise typer.Exit(code=_run_proxy_bridge(s, identity, rm, ssh_mode))
 
     s, created = _select_interactive_session(session, gpu, tpu, high_mem=high_mem)
+    if force:
+        _killStaleSshd(s)
     _warn_accelerator_ignored(gpu, tpu, created, high_mem=high_mem)
     raise typer.Exit(code=_run_interactive_shell(s, identity, created, rm))
 
