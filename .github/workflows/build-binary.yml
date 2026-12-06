@@ -127,6 +127,7 @@ jobs:
         shell: bash
         run: |
           uv run --with pyinstaller pyi-archive_viewer -l "dist/${{ matrix.binary_name }}" > archive-toc.txt || true
+          wc -c archive-toc.txt || true; head -n 30 archive-toc.txt || true
           uv run python .github/audit_binary_size.py "dist/${{ matrix.binary_name }}" archive-toc.txt
 
       - name: Smoke test binary

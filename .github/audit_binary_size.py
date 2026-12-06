@@ -18,11 +18,6 @@ import re
 import sys
 from collections import defaultdict
 
-LINE_RE = re.compile(
-    r"^\s*(\d+),\s*(\d+),\s*(\d+),\s*(?:'([^']+)'|\"([^\"]+)\")\s*,\s*(?:'([^']*)'|\"([^\"]*)\")"
-)
-
-
 def archive_group(name):
     parts = name.replace("\\", "/").split("/")
     if len(parts) > 2 and parts[0] in ("lib", "DLLs", "lib-dynload") and parts[1].startswith("python"):
@@ -33,17 +28,40 @@ def archive_group(name):
 
 
 def parse_archive(path):
-    """(name, uncompressed, compressed, typecode) per archive entry."""
+    """(name, uncompressed, compressed, typecode) per archive entry.
+
+    Deliberately format-tolerant: viewer output differs across PyInstaller
+    versions (tuple order, quoting, alignment). Per line, take the last
+    quoted string as the entry name, a short quoted token before it as the
+    typecode when present, and the last two integers as uncompressed and
+    compressed sizes (last integer alone when only one is present).
+    """
     entries = []
     if not path or not os.path.exists(path):
         return entries
     with open(path, encoding="utf-8", errors="replace") as f:
-        for line in f:
-            m = LINE_RE.match(line)
-            if not m:
-                continue
-            _off, size, csize, t1, t2, n1, n2 = m.groups()
-            entries.append((n1 or n2 or "", int(size), int(csize), t1 or t2 or ""))
+        lines = f.readlines()
+    print(f"[audit] dump `{path}`: {os.path.getsize(path)} bytes, {len(lines)} lines; first lines:")
+    for line in lines[:12]:
+        stripped = line.strip()
+        if stripped:
+            print(f"[audit-dump] {stripped[:160]}")
+    for line in lines:
+        quoted = [a or b for a, b in re.findall(r"'([^']*)'|\"([^\"]*)\"", line)]
+        ints = [int(x) for x in re.findall(r"\d+", line)]
+        if not quoted or not ints:
+            continue
+        name = quoted[-1]
+        if not name or ("/" not in name and "." not in name and len(name) < 3):
+            continue
+        typecode = quoted[-2] if len(quoted) > 1 and len(quoted[-2]) <= 2 else ""
+        if len(ints) >= 3:
+            size, csize = ints[-2], ints[-1]
+        elif len(ints) == 2:
+            size, csize = ints
+        else:
+            size = csize = ints[0]
+        entries.append((name, size, csize, typecode))
     return entries
 
 
