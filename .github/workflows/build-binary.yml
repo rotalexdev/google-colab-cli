@@ -119,6 +119,15 @@ jobs:
             --collect-all pyzmq \
             launcher.py
 
+      # Audit only (Linux amd64): report bundled size by top-level package
+      # from the PyInstaller TOCs. Never fails the build and never changes
+      # the artifact; the numbers are what decide any later trimming.
+      - name: Audit bundled size by package
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          uv run python .github/audit_binary_size.py "dist/${{ matrix.binary_name }}"
+
       - name: Smoke test binary
         shell: bash
         run: |
