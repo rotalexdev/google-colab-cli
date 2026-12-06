@@ -20,6 +20,8 @@ from collections import defaultdict
 
 def archive_group(name):
     parts = name.replace("\\", "/").split("/")
+    if parts and (parts[0].startswith("libarrow") or parts[0].startswith("libparquet")):
+        return "pyarrow-libs"
     if len(parts) > 2 and parts[0] in ("lib", "DLLs", "lib-dynload") and parts[1].startswith("python"):
         return "stdlib"
     if not parts or not parts[0]:
@@ -30,38 +32,33 @@ def archive_group(name):
 def parse_archive(path):
     """(name, uncompressed, compressed, typecode) per archive entry.
 
-    Deliberately format-tolerant: viewer output differs across PyInstaller
-    versions (tuple order, quoting, alignment). Per line, take the last
-    quoted string as the entry name, a short quoted token before it as the
-    typecode when present, and the last two integers as uncompressed and
-    compressed sizes (last integer alone when only one is present).
+    `pyi-archive_viewer -l` prints the header `position, length,
+    uncompressed_length, is_compressed, typecode, name` followed by one
+    such line per entry, where `length` is the compressed size contributed
+    to the onefile. Non-matching lines fall back to a format-tolerant parse
+    (last quoted string = name, last two integers = sizes) so a PyInstaller
+    format change degrades the ranking instead of zeroing it.
     """
     entries = []
     if not path or not os.path.exists(path):
         return entries
+    exact = re.compile(r"^\s*(\d+),\s*(\d+),\s*(\d+),\s*(\d+),\s*'([^']*)',\s*'([^']*)'")
     with open(path, encoding="utf-8", errors="replace") as f:
-        lines = f.readlines()
-    print(f"[audit] dump `{path}`: {os.path.getsize(path)} bytes, {len(lines)} lines; first lines:")
-    for line in lines[:12]:
-        stripped = line.strip()
-        if stripped:
-            print(f"[audit-dump] {stripped[:160]}")
-    for line in lines:
-        quoted = [a or b for a, b in re.findall(r"'([^']*)'|\"([^\"]*)\"", line)]
-        ints = [int(x) for x in re.findall(r"\d+", line)]
-        if not quoted or not ints:
-            continue
-        name = quoted[-1]
-        if not name or ("/" not in name and "." not in name and len(name) < 3):
-            continue
-        typecode = quoted[-2] if len(quoted) > 1 and len(quoted[-2]) <= 2 else ""
-        if len(ints) >= 3:
-            size, csize = ints[-2], ints[-1]
-        elif len(ints) == 2:
-            size, csize = ints
-        else:
-            size = csize = ints[0]
-        entries.append((name, size, csize, typecode))
+        for line in f:
+            m = exact.match(line)
+            if m:
+                _pos, length, uncomp, _iscomp, typecode, name = m.groups()
+                entries.append((name, int(uncomp), int(length), typecode))
+                continue
+            quoted = [a or b for a, b in re.findall(r"'([^']*)'|\"([^\"]*)\"", line)]
+            ints = [int(x) for x in re.findall(r"\d+", line)]
+            if not quoted or len(ints) < 2:
+                continue
+            name = quoted[-1]
+            if not name or ("/" not in name and "." not in name and len(name) < 3):
+                continue
+            typecode = quoted[-2] if len(quoted) > 1 and len(quoted[-2]) <= 2 else ""
+            entries.append((name, ints[-2], ints[-1], typecode))
     return entries
 
 

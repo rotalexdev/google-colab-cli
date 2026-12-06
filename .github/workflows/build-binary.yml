@@ -106,6 +106,15 @@ jobs:
           #   --paths src  : wrong for this repo, see the step above.
           # If CI surfaces another missing package, add exactly one flag for
           # the error it reports -- do not speculatively pad this list.
+          # pyarrow exclusion experiment: pyarrow enters only via
+          # jupyter-kernel-client -> jupyter-mimetypes, which imports it
+          # lazily inside functions (_io/_pandas.py) to convert pandas
+          # objects to Arrow IPC for the
+          # application/vnd.apache.arrow.stream mimetype. Its libarrow*
+          # native libraries were ~38 MiB compressed inside the onefile.
+          # Excluding it breaks only that lazy conversion path
+          # (ModuleNotFoundError when invoked); core CLI flows do not
+          # import it. Delete the flag to restore pyarrow.
           uv run --with pyinstaller pyinstaller --onefile \
             --name ${{ matrix.binary_name }} \
             --runtime-hook .github/utf8_runtime_hook.py \
@@ -117,6 +126,7 @@ jobs:
             --collect-all nbformat \
             --collect-all rpds_py \
             --collect-all pyzmq \
+            --exclude-module pyarrow \
             launcher.py
 
       # Audit only (Linux amd64): report bundled size by top-level package
@@ -127,7 +137,6 @@ jobs:
         shell: bash
         run: |
           uv run --with pyinstaller pyi-archive_viewer -l "dist/${{ matrix.binary_name }}" > archive-toc.txt || true
-          wc -c archive-toc.txt || true; head -n 30 archive-toc.txt || true
           uv run python .github/audit_binary_size.py "dist/${{ matrix.binary_name }}" archive-toc.txt
 
       - name: Smoke test binary
