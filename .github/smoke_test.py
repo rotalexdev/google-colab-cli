@@ -64,7 +64,6 @@ SKILL_MARKER = "Skill: Colab Session Operator"
 # Visible (non-hidden) subcommands. `whoami`, `auth`, `README` and `SKILL` are
 # registered hidden and are deliberately absent from this list.
 EXPECTED_COMMANDS = [
-    "console",
     "download",
     "drivemount",
     "edit",
@@ -72,6 +71,7 @@ EXPECTED_COMMANDS = [
     "help",
     "install",
     "log",
+    "logout",
     "ls",
     "new",
     "pay",
